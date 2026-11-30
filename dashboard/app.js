@@ -8,7 +8,7 @@
   var DATA = window.RADAR;
   if (!DATA) return;
   var app = document.getElementById('board');
-  var state = { q: '', lane: 'all', category: 'all', chain: 'all', minTvl: 0, minOdds: 0, tab: 'board', sort: 'implied', dir: -1, selected: null };
+  var state = { q: '', lane: 'all', category: 'all', chain: 'all', minTvl: 0, minOdds: 0, tab: 'board', view: 'launch', sort: 'rank', dir: 1, selected: null };
 
   var usd = new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD', maximumFractionDigits: 0 });
   function fmtUsd(n) {
@@ -63,6 +63,7 @@
     if (params.get('chain')) state.chain = params.get('chain');
     if (params.get('p')) state.selected = params.get('p');
     if (params.get('tab')) state.tab = params.get('tab');
+    if (params.get('view') === 'full' || params.get('view') === 'launch') state.view = params.get('view');
   }
   function writeHash() {
     var params = new URLSearchParams();
@@ -71,6 +72,7 @@
     if (state.category !== 'all') params.set('category', state.category);
     if (state.chain !== 'all') params.set('chain', state.chain);
     if (state.tab !== 'board') params.set('tab', state.tab);
+    if (state.view !== 'launch') params.set('view', state.view);
     if (state.selected) params.set('p', state.selected);
     var next = params.toString();
     if (next) window.history.replaceState(null, '', '#' + next);
@@ -81,6 +83,7 @@
   function rows() {
     var q = state.q.trim().toLowerCase();
     return DATA.rows.filter(function (r) {
+      if (state.view === 'launch' && r.lane !== 'Watchlist' && r.lane !== 'Farmable') return false;
       if (state.lane !== 'all' && r.lane !== state.lane) return false;
       if (state.category !== 'all' && r.category !== state.category) return false;
       if (state.chain !== 'all' && !(r.chains || []).includes(state.chain)) return false;
@@ -108,6 +111,15 @@
     });
   }
 
+  // Launch # of each slug: its position by board rank inside the 198 Watchlist + Farmable rows.
+  function launchRankMap() {
+    var map = {};
+    DATA.rows.filter(function (r) { return r.lane === 'Watchlist' || r.lane === 'Farmable'; })
+      .slice().sort(function (a, b) { return a.rank - b.rank; })
+      .forEach(function (r, i) { map[r.slug] = i + 1; });
+    return map;
+  }
+
   // ---- header, KPIs, self-check ----
   function header() {
     return el('header', { class: 'top' },
@@ -129,7 +141,7 @@
       el('div', { class: 'kpi' }, el('span', { text: 'Watchlist covered' }), el('b', { class: 'ok', text: watch + ' / ' + DATA.watchlist_size }), el('small', { text: '100% required' })),
       el('div', { class: 'kpi' }, el('span', { text: 'Protocols ranked' }), el('b', { text: String(DATA.board_size) }), el('small', { text: 'whole snapshot' })),
       el('div', { class: 'kpi' }, el('span', { text: 'Farmable rows' }), el('b', { text: String(DATA.farmable_size) }), el('small', { text: 'watchlist + farmable lanes' })),
-      el('div', { class: 'kpi' }, el('span', { text: 'Top pre-token value' }), el('b', { text: fmtUsd(top ? top.implied_value_usd : 0) }), el('small', { text: top ? top.name + ' · rank ' + top.rank : '' })),
+      el('div', { class: 'kpi' }, el('span', { text: 'Top launchable value' }), el('b', { text: fmtUsd(top ? top.implied_value_usd : 0) }), el('small', { text: top ? top.name + ' · rank ' + top.rank : '' })),
       el('div', { class: 'kpi' }, el('span', { text: 'Median implied value' }), el('b', { text: fmtUsd(med ? med.implied_value_usd : 0) }), el('small', { text: 'rank ' + (med ? med.rank : 0) + ' of ' + DATA.board_size })),
       el('div', { class: 'kpi' }, el('span', { text: 'Walk-forward R²' }), el('b', { text: String(DATA.model.walk_forward.r2) }), el('small', { text: '5-fold R² ' + DATA.model.kfold.r2 }))
     );
@@ -161,7 +173,7 @@
     return el('section', { class: 'lede' },
       el('div', null,
         el('h1', null, el('span', { class: 'accent', text: DATA.watchlist_size + ' watchlist protocols' }), ' ranked by fitted implied value'),
-        el('p', { text: 'The watchlist is the floor: every protocol with at least $' + Math.round(DATA.floor_usd / 1e6) + 'M of TVL and no token on record. The radar adds every other protocol in the snapshot — farmable pre-token rows, traded protocols set aside and shown with their recorded market cap, and screened-out rows — so the whole 758-protocol universe is one ranking, by one fitted rule. Traded giants top the raw ranking on balance-sheet size alone; they are not launches. The launch ranking is the Watchlist and Farmable lanes — filter to them to see it. Implied value is a fitted model, not a promise; odds are a peer-record estimate, shown apart from value.' })
+        el('p', { text: 'The watchlist is the floor: every protocol with at least $' + Math.round(DATA.floor_usd / 1e6) + 'M of TVL and no token on record. The radar adds every other protocol in the snapshot — farmable pre-token rows, traded protocols set aside and shown with their recorded market cap, and screened-out rows — so the whole 758-protocol universe is one ranking, by one fitted rule. Traded giants — and screened-out exchanges and wrapped products that still record no token — top the raw ranking on size alone; they are not launches. The launch ranking is the Watchlist and Farmable lanes — filter to them to see it. Implied value is a fitted model, not a promise; odds are a peer-record estimate, shown apart from value.' })
       ),
       kpis(),
       selfCheck()
@@ -191,6 +203,8 @@
     var oddsSelect = el('select', { id: 'minodds', 'aria-label': 'Minimum launch odds' },
       [0, 0.1, 0.25, 0.5].map(function (v) { return el('option', { value: String(v), text: v === 0 ? 'Any odds' : 'Odds ≥ ' + Math.round(v * 100) + '%', selected: state.minOdds === v ? 'selected' : null }); }));
     oddsSelect.addEventListener('change', function () { state.minOdds = Number(oddsSelect.value); render(); });
+    var launchBtn = el('button', { type: 'button', 'aria-pressed': state.view === 'launch' ? 'true' : 'false', text: 'Launch ranking', onclick: function () { state.view = 'launch'; writeHash(); render(); } });
+    var fullBtn = el('button', { type: 'button', 'aria-pressed': state.view === 'full' ? 'true' : 'false', text: 'Full universe', onclick: function () { state.view = 'full'; writeHash(); render(); } });
     var boardBtn = el('button', { type: 'button', 'aria-pressed': state.tab === 'board' ? 'true' : 'false', text: 'Ranked board', onclick: function () { state.tab = 'board'; writeHash(); render(); } });
     var liveBtn = el('button', { type: 'button', 'aria-pressed': state.tab === 'live' ? 'true' : 'false', text: 'Live token', onclick: function () { state.tab = 'live'; writeHash(); render(); } });
     var csvBtn = el('button', { class: 'button', type: 'button', text: 'Export CSV', onclick: exportCsv });
@@ -202,9 +216,10 @@
       el('div', { class: 'field' }, el('label', { for: 'chain', text: 'Chain' }), chainSelect),
       el('div', { class: 'field' }, el('label', { for: 'mintvl', text: 'TVL' }), tvlSelect),
       el('div', { class: 'field' }, el('label', { for: 'minodds', text: 'Odds' }), oddsSelect),
+      el('div', { class: 'field' }, el('span', { class: 'lab', text: 'Ranking' }), el('div', { class: 'tabs' }, launchBtn, fullBtn)),
       el('div', { class: 'field' }, el('span', { class: 'lab', text: 'View' }), el('div', { class: 'tabs' }, boardBtn, liveBtn)),
       csvBtn, clearBtn,
-      el('span', { class: 'count', text: state.tab === 'board' ? rows().length + ' rows shown' : DATA.live.length + ' live-token protocols' })
+      el('span', { class: 'count', text: state.tab === 'board' ? rows().length + (state.view === 'launch' ? ' launch rows shown' : ' rows shown') : DATA.live.length + ' live-token protocols' })
     );
   }
 
@@ -239,6 +254,7 @@
   }
   function boardTable() {
     var list = sortedRows(rows());
+    var launchNos = launchRankMap();
     if (list.length === 0) {
       return el('div', { class: 'panel' }, el('div', { class: 'empty' },
         el('h2', { text: 'No protocol matches that filter' }),
@@ -259,6 +275,7 @@
         onkeydown: function (e) { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); openDetail(r.slug); } }
       },
         el('td', { class: 'num', text: String(r.rank) }),
+        el('td', { class: 'num', text: launchNos[r.slug] ? String(launchNos[r.slug]) : '—' }),
         el('td', null, el('div', { class: 'name' },
           el('b', { text: r.name }),
           el('span', { class: 'sub', text: (r.category || 'Other') + ' on ' + (r.chains && r.chains.length ? r.chains.slice(0, 2).join(', ') : 'an unnamed chain') })
@@ -279,9 +296,10 @@
     return el('div', { class: 'panel' },
       el('div', { class: 'table-wrap' },
         el('table', null,
-          el('caption', null, 'All ' + DATA.board_size + ' protocols, strongest implied value first. Select a row for its model, odds and farm plan. Every row carries the fitted value, so the ranking is one rule; a traded row’s recorded market cap is shown in its detail view.'),
+          el('caption', null, state.view === 'launch' ? 'Launch ranking: the ' + DATA.farmable_size + ' Watchlist and Farmable rows, strongest implied value first. Launch # is the row’s place inside this launch ranking; Rank is its place in the full 758-protocol universe. Select a row for its model, odds and farm plan.' : 'All ' + DATA.board_size + ' protocols, strongest implied value first. Launch # is a row’s place inside the 198-row launch ranking, where it has one; “—” means the row is not launchable. Select a row for its model, odds and farm plan. Every row carries the fitted value, so the ranking is one rule; a traded row’s recorded market cap is shown in its detail view.'),
           el('thead', null, el('tr', null,
             sortHeader('rank', 'Rank'),
+            el('th', { scope: 'col', text: 'Launch #' }),
             sortHeader('name', 'Protocol'),
             el('th', { scope: 'col', text: 'Lane' }),
             sortHeader('tvl', 'TVL'),
@@ -352,12 +370,15 @@
         '5-fold cross-validation (folds by slug order): R² ', el('b', { text: String(m.kfold.r2) }), ', mean absolute log error ', el('b', { text: String(m.kfold.mae_log) }), '. ',
         'A term is dropped only when removing it improves both scores; the table above shows what survived. Predictions are clamped to a log-multiple of [' + m.log_ratio_min + ', ' + m.log_ratio_max + ']; age unknown uses the median age of ' + m.median_age_days + ' days; growth is clamped to [-60, 120]%.'
       ),
+      el('p', null,
+        'Reading the R²: it is low because realised multiples span several orders of magnitude — the prediction is clamped to a log-ratio of [' + m.log_ratio_min + ', ' + m.log_ratio_max + '], a multiple of 0.018× to 7.4× — so the model is built to rank launches, not to price them. Walk-forward R² (' + m.walk_forward.r2 + ') sits above 5-fold R² (' + m.kfold.r2 + ') because extrapolating forward in time is closer to the actual task, finding future launches, than a random fold is.'
+      ),
       el('h3', { text: 'What moves the value' }),
-      el('p', { text: 'The kept terms are ' + keptNames.join(' and ') + '. TVL sets the scale and tilts the multiple down as size grows — mega balance sheets realise lower multiples; seven-day growth tilts it further, the other way from what a first guess would say (fast growers realise lower multiples, the growth already sitting in the TVL). Age and the category prior were tested and dropped: neither improved both held-out scores, so they are not in the model.' }),
+      el('p', { text: 'The kept terms are ' + keptNames.join(' and ') + '. TVL sets the scale and tilts the multiple down as size grows — mega balance sheets realise lower multiples; seven-day growth tilts it further, the other way from what a first guess would say (fast growers realise lower multiples, the growth already sitting in the TVL). Age and the category prior were tested and dropped: neither improved both held-out scores, so they are not in the model. The age term, though dropped from the fit (coefficient 0), still reaches the board through the odds — the age-band survivor discount in the launch odds below.' }),
       el('p', { class: 'odds-note', text: DATA.odds_note }),
       el('h3', { text: 'Benchmarks' }),
       el('p', { class: 'bench' },
-        el('span', null, 'Top 5: ', el('b', { text: top5 })),
+        el('span', null, 'Top 5 launchable: ', el('b', { text: top5 })),
         el('span', null, 'Lanes: ', el('b', { text: 'Watchlist ' + DATA.lane_counts.Watchlist + ' · Farmable ' + DATA.lane_counts.Farmable + ' · Traded ' + DATA.lane_counts.Traded + ' · Set aside ' + DATA.lane_counts['Set aside'] }))
       ),
       el('h3', { text: 'Lane rules' }),
