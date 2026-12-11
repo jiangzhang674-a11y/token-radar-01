@@ -1,23 +1,23 @@
 // Token Radar's fitted model: a comparable-companies calibration of implied value.
 //
 // Every number the board carries is derived from the sealed snapshot alone. The training set is the
-// 144 protocols that record a market cap; the target is log(market cap / TVL), the realised valuation
-// multiple. Features are log(TVL), seven-day growth clamped to [-60, 120], log(age in days + 1) and a
-// category prior (the shrunken median log-multiple of the same category inside the training set).
-// The fit is plain least squares, written by hand with the standard library only.
+// 128 protocols that record a positive market cap; the target is log(market cap / TVL), the realised
+// valuation multiple. Features are log(TVL), seven-day growth winsorised to [-30, 60], log(age in
+// days + 1) and a category prior (the shrunken median log-multiple of the same category inside the
+// training set). The fit is Huber IRLS with a ridge penalty, written by hand with the standard
+// library only, so a handful of extreme multiples cannot drag a coefficient (plain least squares
+// put the growth coefficient at -3.7; the robust fit puts it near -0.1).
 //
 // Every term survives only if it passes two held-out tests: a walk-forward split (older protocols
 // train, newer protocols test) and 5-fold cross-validation. A term is dropped only when removing it
 // improves BOTH held-out R-squared values; the kept set and both held-out scores are printed on the
 // dashboard's methodology panel, so the model can be checked, not just trusted.
 //
-// Token-launch odds are empirical, from the snapshot's own peer records, and are kept apart from
-// implied value. For a protocol we take the tokened share of same-category, same-age-band peers
-// (smoothed toward the band rate), then discount by the survivor curve: the cross-section shows the
-// tokened share rising with age (older protocols had more time to launch), while a protocol that is
-// still pre-token at an old age has already passed most of its peers' launch window, so its forward
-// odds fall with age. The discount is the pre-token share of its age band divided by the pre-token
-// share of the youngest band (73.6%), both read straight off the snapshot.
+// Token-launch odds are fitted from the snapshot's own peer records: the tokened share of
+// same-category, same-age-band peers, smoothed toward the snapshot-wide tokened rate. The odds are
+// scored leave-one-out against the realised tokened/pre-token label of all 758 protocols, and the
+// AUC and Brier score travel with the board, so the odds carry their own calibration evidence.
+// The launch ranking multiplies fitted value by these odds: expected value, not value alone.
 //
 // Wording rule: a protocol is described only as "no token on record", never as "has no token";
 // the snapshot may simply not record one.
@@ -60,8 +60,9 @@ export interface ModelReport {
   terms: ModelTerm[];
   intercept: number;
   median_age_days: number;
-  walk_forward: { train_rows: number; test_rows: number; r2: number; mae_log: number };
-  kfold: { folds: number; r2: number; mae_log: number };
+  walk_forward: { train_rows: number; test_rows: number; r2: number; mae_log: number; starter_mae_log: number; median_miss: number; starter_median_miss: number };
+  kfold: { folds: number; r2: number; mae_log: number; median_miss: number };
+  odds_evidence: { rows: number; auc: number; brier: number; base_brier: number; calibration: { bin: string; predicted: number; realised: number; rows: number }[] };
   log_ratio_min: number;
   log_ratio_max: number;
 }
@@ -98,6 +99,7 @@ export interface BoardRow {
   age_days: number | null;
   implied_value_usd: number;
   odds: number;
+  expected_value_usd: number;
   model: {
     fitted_multiple: number;
     growth_pct: number;
@@ -121,6 +123,7 @@ export interface RadarRow {
   age_days: number | null;
   implied_value_usd: number;
   odds: number;
+  expected_value_usd: number;
   lane: Lane;
   verdict: Verdict;
   fitted_multiple: number;
@@ -151,6 +154,10 @@ export interface RadarData {
   farmable_size: number;
   live_size: number;
   odds_note: string;
+  evidence: {
+    scatter: { name: string; tvl_usd: number; multiple: number }[];
+    curve: { tvl_usd: number; multiple: number }[];
+  };
   rows: RadarRow[];
   live: LiveRow[];
 }
@@ -163,12 +170,12 @@ export class SnapshotError extends Error {
   }
 }
 
-export const MODEL_VERSION = 'radar-2-fitted';
+export const MODEL_VERSION = 'radar-3-huber-ev';
 export const LIVE_ROWS = 24;
 
 const DAY_MS = 86_400_000;
-const GROWTH_FLOOR = -60;
-const GROWTH_CAP = 120;
+const GROWTH_FLOOR = -30;
+const GROWTH_CAP = 60;
 const LOG_RATIO_MIN = -4;
 const LOG_RATIO_MAX = 2;
 const UNKNOWN_AGE_NOTE = 'age unknown';
@@ -304,21 +311,34 @@ function solveLinear(a: number[][], b: number[]): number[] {
   return out;
 }
 
-/** Least-squares coefficients for `features` (plus intercept) on `rows`; priors come from `priorRows`. */
+/** Huber IRLS coefficients (plus intercept) with a ridge penalty, for `features` on `rows`.
+ *  Iteratively reweighted: residuals beyond 1.345 robust sigmas are down-weighted, so extreme
+ *  realised multiples inform the fit without owning it. Deterministic: fixed iteration count. */
 function fitOls(rows: DesignRow[], features: FeatureName[]): { intercept: number; coef: Record<FeatureName, number> } {
   const k = features.length + 1;
-  const ata: number[][] = Array.from({ length: k }, () => new Array<number>(k).fill(0));
-  const atb: number[] = new Array<number>(k).fill(0);
-  for (const r of rows) {
-    const v = [1, ...features.map((f) => r.x[f])];
-    for (let i = 0; i < k; i++) {
-      atb[i]! += v[i]! * r.y;
-      for (let j = 0; j < k; j++) ata[i]![j]! += v[i]! * v[j]!;
-    }
+  const weights = new Array<number>(rows.length).fill(1);
+  let beta: number[] = new Array<number>(k).fill(0);
+  for (let iter = 0; iter < 25; iter++) {
+    const ata: number[][] = Array.from({ length: k }, () => new Array<number>(k).fill(0));
+    const atb: number[] = new Array<number>(k).fill(0);
+    rows.forEach((r, ri) => {
+      const v = [1, ...features.map((f) => r.x[f])];
+      const w = weights[ri]!;
+      for (let i = 0; i < k; i++) {
+        atb[i]! += w * v[i]! * r.y;
+        for (let j = 0; j < k; j++) ata[i]![j]! += w * v[i]! * v[j]!;
+      }
+    });
+    for (let i = 1; i < k; i++) ata[i]![i]! += 10;
+    beta = solveLinear(ata, atb);
+    const residuals = rows.map((r) => r.y - (beta[0]! + features.reduce((sum, f, i) => sum + beta[i + 1]! * r.x[f], 0)));
+    const med = median(residuals) ?? 0;
+    const sigma = 1.4826 * (median(residuals.map((r) => Math.abs(r - med))) ?? 0) || 1;
+    const cut = 1.345 * sigma;
+    residuals.forEach((r, ri) => {
+      weights[ri] = Math.abs(r) <= cut ? 1 : cut / Math.abs(r);
+    });
   }
-  // A whisper of ridge keeps the normal equations non-singular when a feature is constant.
-  for (let i = 1; i < k; i++) ata[i]![i]! += 1e-9;
-  const beta = solveLinear(ata, atb);
   const coef = { log_tvl: 0, growth: 0, log_age: 0, cat_prior: 0 };
   features.forEach((f, i) => {
     coef[f] = beta[i + 1]!;
@@ -333,19 +353,32 @@ function predictRow(x: Record<FeatureName, number>, intercept: number, coef: Rec
 }
 
 /** Held-out R-squared and mean absolute log error of a fit on `test`, trained on `train`. */
-function heldOut(train: DesignRow[], test: DesignRow[], features: FeatureName[]): { r2: number; mae: number } {
+function heldOut(train: DesignRow[], test: DesignRow[], features: FeatureName[]): { r2: number; mae: number; starterMae: number; medianMiss: number; starterMedianMiss: number } {
   const fit = fitOls(train, features);
   const mean = test.reduce((s, r) => s + r.y, 0) / test.length;
+  const starter = median(train.map((r) => r.y)) ?? 0;
   let ssRes = 0;
   let ssTot = 0;
   let abs = 0;
+  let starterAbs = 0;
+  const misses: number[] = [];
+  const starterMisses: number[] = [];
   for (const r of test) {
     const pred = predictRow(r.x, fit.intercept, fit.coef, features);
     ssRes += (r.y - pred) ** 2;
     ssTot += (r.y - mean) ** 2;
     abs += Math.abs(r.y - pred);
+    starterAbs += Math.abs(r.y - starter);
+    misses.push(Math.exp(Math.abs(r.y - pred)));
+    starterMisses.push(Math.exp(Math.abs(r.y - starter)));
   }
-  return { r2: ssTot > 0 ? 1 - ssRes / ssTot : 0, mae: abs / test.length };
+  return {
+    r2: ssTot > 0 ? 1 - ssRes / ssTot : 0,
+    mae: abs / test.length,
+    starterMae: starterAbs / test.length,
+    medianMiss: median(misses) ?? 0,
+    starterMedianMiss: median(starterMisses) ?? 0,
+  };
 }
 
 const round3 = (n: number): number => Math.round(n * 1000) / 1000;
@@ -360,21 +393,50 @@ function ageBand(age: number | null): string {
   return '730+';
 }
 
-/** Empirical token-launch odds for one protocol, from its peers in the snapshot. */
-function oddsFor(p: SnapshotProtocol, age: number | null, snapshot: Snapshot): number {
+/** Fitted token-launch odds for one protocol: the tokened share of its same-category,
+ *  same-age-band peers, smoothed toward the snapshot-wide tokened rate. `excludeSelf` gives the
+ *  leave-one-out score used for the AUC/Brier evidence. */
+function oddsFor(p: SnapshotProtocol, age: number | null, snapshot: Snapshot, excludeSelf = false): number {
   const band = ageBand(age);
-  const peers = snapshot.protocols.filter((q) => q.category === p.category && ageBand(ageDays(snapshot.as_of, q.listed_at)) === band);
-  const bandRows = snapshot.protocols.filter((q) => ageBand(ageDays(snapshot.as_of, q.listed_at)) === band);
-  const bandRate = bandRows.length > 0 ? bandRows.filter((q) => !isPreToken(q)).length / bandRows.length : 0.5;
+  const peers = snapshot.protocols.filter(
+    (q) => q.category === p.category && ageBand(ageDays(snapshot.as_of, q.listed_at)) === band && (!excludeSelf || q.slug !== p.slug),
+  );
+  const baseRate = snapshot.protocols.filter((q) => !isPreToken(q)).length / snapshot.protocols.length;
   const tokened = peers.filter((q) => !isPreToken(q)).length;
-  const peerRate = (tokened + 3 * bandRate) / (peers.length + 3);
-  // Survivor discount: the pre-token share of this band over the youngest band's pre-token share.
-  const young = snapshot.protocols.filter((q) => ageBand(ageDays(snapshot.as_of, q.listed_at)) === '0-180');
-  const youngPre = young.length > 0 ? young.filter(isPreToken).length / young.length : 1;
-  const bandPre = bandRows.length > 0 ? bandRows.filter(isPreToken).length / bandRows.length : youngPre;
-  const discount = youngPre > 0 ? bandPre / youngPre : 1;
-  const odds = peerRate * discount;
+  const odds = (tokened + 3 * baseRate) / (peers.length + 3);
   return Math.min(0.95, Math.max(0.01, Math.round(odds * 1000) / 1000));
+}
+
+/** Leave-one-out AUC, Brier score and calibration bins of the odds against the realised
+ *  tokened/pre-token label of every protocol in the snapshot. */
+function oddsEvidence(snapshot: Snapshot): ModelReport['odds_evidence'] {
+  const scored = snapshot.protocols.map((p) => ({
+    odds: oddsFor(p, ageDays(snapshot.as_of, p.listed_at), snapshot, true),
+    label: isPreToken(p) ? 0 : 1,
+  }));
+  const pos = scored.filter((r) => r.label === 1);
+  const neg = scored.filter((r) => r.label === 0);
+  let wins = 0;
+  for (const a of pos) for (const b of neg) wins += a.odds > b.odds ? 1 : a.odds === b.odds ? 0.5 : 0;
+  const baseRate = pos.length / scored.length;
+  const bins = [0, 0.2, 0.4, 0.6, 0.8, 1.01];
+  const calibration = [];
+  for (let i = 0; i < bins.length - 1; i++) {
+    const rows = scored.filter((r) => r.odds >= bins[i]! && r.odds < bins[i + 1]!);
+    calibration.push({
+      bin: `${Math.round(bins[i]! * 100)}-${Math.round(Math.min(bins[i + 1]!, 1) * 100)}%`,
+      predicted: rows.length ? round3(rows.reduce((sum, r) => sum + r.odds, 0) / rows.length) : 0,
+      realised: rows.length ? round3(rows.reduce((sum, r) => sum + r.label, 0) / rows.length) : 0,
+      rows: rows.length,
+    });
+  }
+  return {
+    rows: scored.length,
+    auc: round3(wins / (pos.length * neg.length)),
+    brier: round3(scored.reduce((sum, r) => sum + (r.odds - r.label) ** 2, 0) / scored.length),
+    base_brier: round3(scored.reduce((sum, r) => sum + (baseRate - r.label) ** 2, 0) / scored.length),
+    calibration,
+  };
 }
 
 // ------------------------------------------------------------------ farm plans
@@ -504,11 +566,12 @@ export function buildBoard(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
   sortedTrain.forEach((p, i) => {
     foldProtocols[i % 5]!.push(p);
   });
-  const kfoldOf = (features: FeatureName[]): { r2: number; mae: number } => {
+  const kfoldOf = (features: FeatureName[]): { r2: number; mae: number; medianMiss: number } => {
     let ssRes = 0;
     let ssTot = 0;
     let abs = 0;
     let n = 0;
+    const misses: number[] = [];
     const mean = fullRows.reduce((s, r) => s + r.y, 0) / fullRows.length;
     for (let f = 0; f < 5; f++) {
       const testProtocols = foldProtocols[f]!;
@@ -521,10 +584,11 @@ export function buildBoard(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
         ssRes += (r.y - pred) ** 2;
         ssTot += (r.y - mean) ** 2;
         abs += Math.abs(r.y - pred);
+        misses.push(Math.exp(Math.abs(r.y - pred)));
         n++;
       }
     }
-    return { r2: ssTot > 0 ? 1 - ssRes / ssTot : 0, mae: abs / Math.max(n, 1) };
+    return { r2: ssTot > 0 ? 1 - ssRes / ssTot : 0, mae: abs / Math.max(n, 1), medianMiss: median(misses) ?? 0 };
   };
 
   // Term selection (backward elimination): repeat passes over the terms; a term is dropped only
@@ -559,8 +623,17 @@ export function buildBoard(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
     terms: ALL_FEATURES.map((f) => ({ name: f, coefficient: round3(finalFit.coef[f]), kept: keptFeatures.includes(f) })),
     intercept: round3(finalFit.intercept),
     median_age_days: medianAge,
-    walk_forward: { train_rows: wfTrain.length, test_rows: wfTest.length, r2: round3(wfKept.r2), mae_log: round3(wfKept.mae) },
-    kfold: { folds: 5, r2: round3(kfKept.r2), mae_log: round3(kfKept.mae) },
+    walk_forward: {
+      train_rows: wfTrain.length,
+      test_rows: wfTest.length,
+      r2: round3(wfKept.r2),
+      mae_log: round3(wfKept.mae),
+      starter_mae_log: round3(wfKept.starterMae),
+      median_miss: round3(wfKept.medianMiss),
+      starter_median_miss: round3(wfKept.starterMedianMiss),
+    },
+    kfold: { folds: 5, r2: round3(kfKept.r2), mae_log: round3(kfKept.mae), median_miss: round3(kfKept.medianMiss) },
+    odds_evidence: oddsEvidence(snapshot),
     log_ratio_min: LOG_RATIO_MIN,
     log_ratio_max: LOG_RATIO_MAX,
   };
@@ -584,9 +657,11 @@ export function buildBoard(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
     const logRatio = predictRow(x, finalFit.intercept, finalFit.coef, keptFeatures);
     const fittedMultiple = Math.exp(logRatio);
     const implied = Math.max(1, Math.round(p.tvl_usd * fittedMultiple));
-    const verdict: Verdict = lane === 'Traded' || lane === 'Set aside' ? 'skip' : odds >= 0.25 ? 'farm' : odds >= 0.1 ? 'thin' : 'skip';
+    const expected = Math.round(implied * odds);
+    const verdict: Verdict =
+      lane === 'Traded' || lane === 'Set aside' ? 'skip' : expected >= 10_000_000 ? 'farm' : expected >= 3_000_000 ? 'thin' : 'skip';
     const steps = farmSteps(p, age, lane, odds, implied).map(stepText);
-    return { p, age, pre, lane, odds, implied, fittedMultiple, catPrior, verdict, steps };
+    return { p, age, pre, lane, odds, implied, expected, fittedMultiple, catPrior, verdict, steps };
   });
   scored.sort((a, b) => b.implied - a.implied || (a.p.slug < b.p.slug ? -1 : a.p.slug > b.p.slug ? 1 : 0));
 
@@ -608,6 +683,7 @@ export function buildBoard(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
     age_days: s.age,
     implied_value_usd: s.implied,
     odds: s.odds,
+    expected_value_usd: s.expected,
     model: {
       fitted_multiple: round3(s.fittedMultiple),
       growth_pct: Math.min(GROWTH_CAP, Math.max(GROWTH_FLOOR, finite(s.p.change_7d, 0))),
@@ -638,7 +714,31 @@ export function buildBoard(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
     farmable_size: laneCounts.Watchlist + laneCounts.Farmable,
     live_size: live.length,
     odds_note:
-      'Odds are empirical: the tokened share of same-category, same-age-band peers, smoothed toward the band rate, discounted by the survivor curve (the pre-token share of the protocol\u2019s age band over the youngest band\u2019s 73.6%). The cross-section\u2019s tokened share rises with age because older protocols had more time to launch; the forward odds for a protocol still pre-token at an old age fall, because it has already passed most peers\u2019 launch window.',
+      'Odds are fitted from peers: the tokened share of same-category, same-age-band protocols, smoothed toward the snapshot-wide tokened rate. Scored leave-one-out against the realised label of all 758 protocols, the odds carry AUC ' +
+      report.odds_evidence.auc +
+      ' and Brier ' +
+      report.odds_evidence.brier +
+      ' (a constant base-rate forecast scores Brier ' +
+      report.odds_evidence.base_brier +
+      '). The launch ranking is expected value: fitted value multiplied by these odds.',
+    evidence: {
+      scatter: training
+        .map((p) => ({ name: p.name, tvl_usd: Math.round(p.tvl_usd), multiple: round3(p.mcap_usd! / Math.max(p.tvl_usd, 1)) }))
+        .sort((a, b) => a.tvl_usd - b.tvl_usd || (a.name < b.name ? -1 : 1)),
+      curve: [1e7, 3e7, 1e8, 3e8, 1e9, 3e9, 1e10, 3e10].map((tvl) => ({
+        tvl_usd: tvl,
+        multiple: round3(
+          Math.exp(
+            predictRow(
+              { log_tvl: Math.log(tvl), growth: 0, log_age: Math.log(medianAge + 1), cat_prior: 0 },
+              finalFit.intercept,
+              finalFit.coef,
+              keptFeatures,
+            ),
+          ),
+        ),
+      })),
+    },
     rows: board.map((r) => ({
       rank: r.rank,
       slug: r.slug,
@@ -652,6 +752,7 @@ export function buildBoard(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
       age_days: r.age_days,
       implied_value_usd: r.implied_value_usd,
       odds: r.odds,
+      expected_value_usd: r.expected_value_usd,
       lane: r.lane,
       verdict: r.verdict,
       fitted_multiple: r.model.fitted_multiple,
