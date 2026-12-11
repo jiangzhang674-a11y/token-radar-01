@@ -159,3 +159,56 @@ dialog.detail::backdrop { background: rgba(0, 0, 0, 0.65); }
   .check ul { grid-template-columns: 1fr; }
   .equation { grid-template-columns: 1fr; }
 }
+
+/* radar-3: evidence-first cover — 14 data rows on the first screen */
+.shell { padding-top: 10px; }
+.top { padding: 2px 0 8px; }
+.lede { padding: 10px 0 0; }
+.lede h1 { font-size: 19px; margin-bottom: 0; }
+.kpis { margin: 10px 0 8px; }
+.kpi { padding: 8px 12px; }
+.kpi b { font-size: 17px; }
+.strip { display: flex; flex-wrap: wrap; gap: 6px 18px; align-items: center; border: 1px solid var(--line); background: var(--panel); padding: 7px 12px; margin-bottom: 10px; font-family: var(--mono); font-size: 12px; color: var(--muted); }
+.strip-title { color: var(--text); letter-spacing: 0.08em; }
+.strip .pass { color: var(--accent); font-weight: 700; }
+.strip .fail { color: var(--bad); font-weight: 700; }
+.controls { padding: 9px 12px; margin-bottom: 8px; gap: 8px; }
+.field input[type="search"], .field select { padding: 5px 8px; min-width: 128px; }
+.field input[type="search"] { min-width: 190px; }
+.tabs button, .button { padding: 5px 10px; }
+caption { padding: 7px 12px; }
+th, td { padding: 5px 10px; }
+.name b { font-size: 13px; display: inline; }
+.name .sub { display: inline; margin-left: 8px; font-size: 11.5px; }
+.bar { min-width: 64px; margin-bottom: 2px; }
+td .ev { color: var(--accent); font-weight: 700; }
+.scatter-wrap { border: 1px solid var(--line); background: var(--bg); padding: 6px; margin: 10px 0; }
+.scatter { width: 100%; height: auto; display: block; }
+.scatter .grid { stroke: var(--line); stroke-width: 1; }
+.scatter .axis { fill: var(--muted); font-family: var(--mono); font-size: 11px; }
+.scatter .dot { fill: var(--blue); opacity: 0.65; }
+.scatter .curve { stroke: var(--accent); stroke-width: 2.5; }
+.scatter .dot-hl { fill: none; stroke: var(--warn); stroke-width: 2.5; }
+.scatter .hl-label { fill: var(--warn); font-family: var(--mono); font-size: 12px; font-weight: 700; }
+.evidence-cols { display: grid; grid-template-columns: 1fr 1fr; gap: 24px; }
+dialog.detail { max-width: 760px; }
+.cmp-self td { background: #14231a; font-weight: 600; }
+.whatif { border-top: 1px dashed var(--line); margin-top: 12px; padding-top: 10px; display: flex; flex-wrap: wrap; gap: 10px 22px; align-items: center; }
+.whatif h3 { width: 100%; margin: 0; }
+.whatif label { color: var(--muted); font-family: var(--mono); font-size: 12px; display: flex; gap: 8px; align-items: center; }
+.whatif input[type="range"] { accent-color: var(--accent); width: 150px; }
+.whatif-out { font-family: var(--mono); color: var(--accent); }
+@media (max-width: 900px) { .evidence-cols { grid-template-columns: 1fr; } }
+.kpi small { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.strip { font-size: 11.5px; gap: 4px 14px; padding: 6px 12px; }
+.controls { align-items: center; }
+.field { flex-direction: row; align-items: center; gap: 6px; }
+.field label, .field .lab { font-size: 10px; }
+.field input[type="search"] { min-width: 150px; }
+.field select { min-width: 104px; }
+th, td { padding: 4px 9px; }
+tbody tr { height: 31px; }
+caption { padding: 6px 12px; font-size: 12px; }
+.shell { max-width: 1260px; }
+.bar { min-width: 42px; }
+.name .sub { font-size: 11px; }
